@@ -18,7 +18,7 @@ $refs += Join-Path $plugins 'ICSCoop\ICSCoop.dll'
 $cscArgs = @('/nologo', '/noconfig', '/nostdlib', '/target:library', '/optimize+', '/codepage:65001', '/nowarn:1701,1702', "/out:$out")
 if ($Test) { $cscArgs += '/define:TEST' }
 $cscArgs += $refs | ForEach-Object { "/reference:$_" }
-$cscArgs += Join-Path $PSScriptRoot 'src\CafeTogether.cs'
+$cscArgs += Get-ChildItem (Join-Path $PSScriptRoot 'src') -Filter *.cs | ForEach-Object FullName
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" @cscArgs
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 "Built $out"

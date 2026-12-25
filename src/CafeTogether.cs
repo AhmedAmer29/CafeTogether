@@ -16,7 +16,7 @@ using UnityEngine.SceneManagement;
 namespace CafeTogether
 {
     // Add-on for the ICSCoop mod. It does not change ICSCoop's own file.
-    [BepInPlugin("ahmed.cafetogether", "Cafe Together", "0.1.0")]
+    [BepInPlugin("ahmed.cafetogether", "Cafe Together", "0.2.0")]
     [BepInDependency("com.icscoop.multiplayer")]
     public class CafeTogetherPlugin : BaseUnityPlugin
     {
@@ -30,11 +30,13 @@ namespace CafeTogether
             go.hideFlags = HideFlags.HideAndDontSave;
             go.AddComponent<Session>();
             go.AddComponent<Screens>();
+            go.AddComponent<PlaceNet>();
+            go.AddComponent<Storefronts>();
 #if TEST
             go.AddComponent<SelfTest>();
 #endif
             Harmony.CreateAndPatchAll(typeof(Hooks), "ahmed.cafetogether");
-            Log.LogInfo("Cafe Together 0.1.0 loaded.");
+            Log.LogInfo("Cafe Together 0.2.0 loaded.");
         }
     }
 
@@ -53,8 +55,9 @@ namespace CafeTogether
     // Who is in the group, and moving between cafes.
     //
     // "Shared" is ICSCoop's normal co-op.
-    // "Own" keeps a visible Steam group lobby for everyone, while each player also hosts their own
-    // cafe through ICSCoop in an invisible lobby. Visiting means joining a friend's cafe lobby.
+    // "Own" is a city with several cafes. A visible Steam group lobby holds everyone, while each player
+    // also hosts their own cafe through ICSCoop in an invisible lobby. Visiting means joining a friend's
+    // cafe lobby. The friends' cafes are places stored in the host's save (see Places.cs).
     // Every change of cafe goes through the main menu scene, because that is where ICSCoop
     // stores the current co-op cafe and puts the player's own save back.
     public class Session : MonoBehaviour
@@ -66,6 +69,9 @@ namespace CafeTogether
         public CSteamID Group = CSteamID.Nil;
         public bool Visiting;
         public string VisitName = "";
+        public ulong VisitId;
+        public CSteamID HostId = CSteamID.Nil;
+        public int PlaceCount = PlaceBook.Max;
         public bool OpenToFriends = true;
         public bool AutoInvite;
         public List<Member> Members = new List<Member>();
@@ -172,6 +178,7 @@ namespace CafeTogether
             _homeSlot = CoopSaves.Active;
             Visiting = true;
             VisitName = m.Name;
+            VisitId = m.Id.m_SteamID;
             Push("world", "0");
             Push("state", "visiting " + m.Name);
             M.Notify("Going to " + m.Name + "'s cafe...");
@@ -210,8 +217,9 @@ namespace CafeTogether
                 if (M.IsHost && WorldLobby.IsValid() && now > _groupRetry)
                 {
                     _groupRetry = now + 15f;
+                    if (!PlaceNet.I.IsHost) PlaceNet.I.OpenAsHost(CoopSaves.Active, PlaceCount);
                     MakingGroup = true;
-                    _crGroup.Set(SteamMatchmaking.CreateLobby(OpenToFriends ? ELobbyType.k_ELobbyTypeFriendsOnly : ELobbyType.k_ELobbyTypePrivate, CoopManager.MaxPlayers));
+                    _crGroup.Set(SteamMatchmaking.CreateLobby(OpenToFriends ? ELobbyType.k_ELobbyTypeFriendsOnly : ELobbyType.k_ELobbyTypePrivate, 1 + PlaceNet.I.Book.List.Count));
                     MakingGroup = false;
                 }
                 return;
@@ -268,7 +276,9 @@ namespace CafeTogether
             if (fail || r.m_eResult != EResult.k_EResultOK) { M.Notify("Steam could not make the group. Trying again..."); return; }
             var id = new CSteamID(r.m_ulSteamIDLobby);
             if (Mode != PlayMode.Own || InGroup) { SteamMatchmaking.LeaveLobby(id); return; }
-            SteamMatchmaking.SetLobbyData(id, "ct_mode", "own");
+            HostId = SteamUser.GetSteamID();
+            SteamMatchmaking.SetLobbyData(id, "ct_mode", "city");
+            SteamMatchmaking.SetLobbyData(id, "ct_host", HostId.m_SteamID.ToString());
             EnterGroup(id);
             CafeTogetherPlugin.Log.LogInfo("Group ready.");
             if (AutoInvite) { AutoInvite = false; Screens.I.OpenPanelSoon(); }
@@ -285,17 +295,25 @@ namespace CafeTogether
 
         public void JoinedGroup(CSteamID id)
         {
+            ulong host;
+            ulong.TryParse(SteamMatchmaking.GetLobbyData(id, "ct_host"), out host);
+            HostId = new CSteamID(host);
+            PlaceNet.I.Reset();
             EnterGroup(id);
             Visiting = false;
-            Push("state", "choosing a cafe");
-            Screens.I.ShowPickOwn();
+            Push("state", "choosing a place");
+            Screens.I.ShowPlaces();
         }
 
         public void LeaveGroup()
         {
+            // Hand the latest state of my place to the host before going.
+            if (InGroup && PlaceNet.I.MyFile != null && !Visiting && M.IsHost && CoopManager.InGame) M.SaveWorldNow("leaving the city");
             Visiting = false;
             _joinTarget = 0;
             if (InGroup) SteamMatchmaking.LeaveLobby(Group);
+            PlaceNet.I.Reset();
+            HostId = CSteamID.Nil;
             Group = CSteamID.Nil;
             Members.Clear();
             Mode = PlayMode.Shared;
@@ -316,7 +334,7 @@ namespace CafeTogether
     public class Screens : MonoBehaviour
     {
         public static Screens I;
-        enum Page { Home, Host, Join, PickOwn }
+        enum Page { Home, Host, Join, Places }
 
         class Friend { public CSteamID Id, Lobby; public string Name; public bool Playing; }
 
@@ -339,7 +357,7 @@ namespace CafeTogether
         void Awake() { I = this; }
 
         public bool PanelOpen { get { return _panel; } }
-        public void ShowPickOwn() { _page = Page.PickOwn; _wasOpen = true; MainMenu.LobbyOpen = true; }
+        public void ShowPlaces() { _page = Page.Places; _wasOpen = true; MainMenu.LobbyOpen = true; }
 #if TEST
         public void TestPage(string p) { _page = (Page)Enum.Parse(typeof(Page), p); _wasOpen = true; MainMenu.LobbyOpen = true; }
 #endif
@@ -562,7 +580,7 @@ namespace CafeTogether
 
         void DrawMenu()
         {
-            string title = _page == Page.Home ? "PLAY TOGETHER" : _page == Page.Host ? "HOST A GAME" : _page == Page.Join ? "JOIN A FRIEND" : "PICK YOUR CAFE";
+            string title = _page == Page.Home ? "PLAY TOGETHER" : _page == Page.Host ? "HOST A GAME" : _page == Page.Join ? "JOIN A FRIEND" : "PICK YOUR PLACE";
             GUI.Label(new Rect(50, 30, 1260, 70), title, _title);
 
             if (Session.M.Online || Session.I.Busy)
@@ -580,11 +598,12 @@ namespace CafeTogether
                 GUI.Label(new Rect(50, 300, 1260, 100), "Steam isn't connected. Start the game from Steam.", _center);
             else if (_page == Page.Home) DrawHome();
             else if (_page == Page.Join) DrawJoin();
+            else if (_page == Page.Places) DrawPlaces();
             else DrawHost();
 
             if (B(new Rect(50, 778, 250, 58), _page == Page.Home ? "CLOSE" : "BACK", _button, true))
             {
-                if (_page == Page.PickOwn) Session.I.LeaveGroup();
+                if (_page == Page.Places) Session.I.LeaveGroup();
                 if (_page == Page.Home) MainMenu.LobbyOpen = false;
                 else _page = Page.Home;
             }
@@ -601,26 +620,19 @@ namespace CafeTogether
 
         void DrawHost()
         {
-            bool pick = _page == Page.PickOwn;
+            bool own = Session.I.Mode == PlayMode.Own;
             float y = 120;
-            if (!pick)
             {
-                bool own = Session.I.Mode == PlayMode.Own;
                 if (B(new Rect(50, y, 610, 150), "<size=28><color=#ffcc29>SAME CAFE</color></size>\nEveryone works in one cafe. You share the money, the customers and the work.", own ? _card : _cardOn, true)) Session.I.Mode = PlayMode.Shared;
-                if (B(new Rect(700, y, 610, 150), "<size=28><color=#ffcc29>OWN CAFES</color></size>\nEach of you runs your own cafe. Compare money and visit each other.", own ? _cardOn : _card, true)) Session.I.Mode = PlayMode.Own;
+                if (B(new Rect(700, y, 610, 150), "<size=28><color=#ffcc29>OWN CAFES</color></size>\nOne city, a cafe for everyone. Friends get their own place in your save and can come back to it.", own ? _cardOn : _card, true)) Session.I.Mode = PlayMode.Own;
                 y += 175;
-            }
-            else
-            {
-                GUI.Label(new Rect(50, y, 1260, 40), "You joined a group where everyone runs their own cafe. Which one is yours?", _text);
-                y += 65;
             }
 
             GUI.Label(new Rect(50, y, 610, 40), "SAVED CAFES", _head);
             GUI.Label(new Rect(700, y, 610, 40), "NEW CAFE", _head);
             y += 50;
 
-            var slots = CoopSaves.List(false);
+            var slots = CoopSaves.List(false).Where(q => !System.IO.Path.GetFileName(q.File).StartsWith("place_")).ToList();
             bool solo = PlayerPrefs.GetInt("gamestart") > 5;
             float h = 700 - y;
             int rows = slots.Count + (solo ? 1 : 0);
@@ -629,14 +641,14 @@ namespace CafeTogether
             float ry = 0;
             if (solo)
             {
-                if (B(new Rect(0, ry, 580, 58), "My single player cafe", _useSolo ? Sel() : _button, true)) { _useSolo = true; _slot = null; }
+                if (B(new Rect(0, ry, 580, 58), "My single player cafe", _useSolo ? Sel() : _button, true)) { _useSolo = true; _slot = null; UsePlacesOf(null); }
                 ry += 66;
             }
             string delete = null;
             foreach (var sl in slots)
             {
                 bool on = !_useSolo && _slot == sl.File;
-                if (B(new Rect(0, ry, 460, 58), Short(sl.Name, 20) + "   <color=#7dff8a>$" + sl.Money.ToString("N0", CultureInfo.InvariantCulture) + "</color>", on ? Sel() : _button, true)) { _slot = sl.File; _useSolo = false; }
+                if (B(new Rect(0, ry, 460, 58), Short(sl.Name, 20) + "   <color=#7dff8a>$" + sl.Money.ToString("N0", CultureInfo.InvariantCulture) + "</color>", on ? Sel() : _button, true)) { _slot = sl.File; _useSolo = false; UsePlacesOf(_slot); }
                 bool sure = _confirm == sl.File && Time.realtimeSinceStartup < _confirmUntil;
                 if (B(new Rect(468, ry, 112, 58), sure ? "<color=#ff7b7b>SURE?</color>" : "DELETE", _button, true))
                 {
@@ -652,7 +664,13 @@ namespace CafeTogether
             if (B(new Rect(700, y + 70, 610, 50), (_rich ? "[X]" : "[  ]") + "  Start with $20,000 instead of $10,000", _button, true)) _rich = !_rich;
             if (B(new Rect(700, y + 132, 610, 66), "CREATE AND START", _big, _newName.Trim().Length > 0)) Go(null, _newName.Trim());
 
-            if (!pick)
+            if (own)
+            {
+                GUI.Label(new Rect(700, y + 285, 350, 54), "PLACES FOR FRIENDS", _head);
+                for (int i = 1; i <= PlaceBook.Max; i++)
+                    if (B(new Rect(1060 + (i - 1) * 86, y + 285, 78, 54), i.ToString(), Session.I.PlaceCount == i ? _big : _button, true)) Session.I.PlaceCount = i;
+                GUI.Label(new Rect(700, y + 346, 610, 60), "Each friend claims one and it stays theirs. You can add more later. Taken places are never removed.", _dim);
+            }
             {
                 bool open = Session.I.OpenToFriends;
                 if (B(new Rect(700, y + 220, 610, 50), (open ? "[X]" : "[  ]") + "  Friends can join without an invite", _button, true)) Session.I.OpenToFriends = !open;
@@ -670,6 +688,41 @@ namespace CafeTogether
                 _selBtn.normal.background = _selBtn.hover.background = _selBtn.active.background = _sel;
             }
             return _selBtn;
+        }
+
+        static void UsePlacesOf(string slot)
+        {
+            if (PlaceBook.Exists(slot)) Session.I.PlaceCount = Mathf.Max(1, PlaceBook.Open(slot).List.Count);
+        }
+
+        void DrawPlaces()
+        {
+            var net = PlaceNet.I;
+            GUI.Label(new Rect(50, 110, 1260, 40), "This is " + Short(SteamFriends.GetFriendPersonaName(Session.I.HostId), 24) + "'s city. Your place is saved here under your name.", _dim);
+            if (!net.Known) { GUI.Label(new Rect(50, 330, 1260, 100), "Asking the host for the places...", _center); return; }
+            ulong me = SteamUser.GetSteamID().m_SteamID;
+            bool mine = net.Places.Any(p => p.Owner == me);
+            float y = 165;
+            for (int i = 0; i < net.Places.Count; i++)
+            {
+                var p = net.Places[i];
+                bool isMine = p.Owner == me;
+                GUI.DrawTexture(new Rect(50, y, 1260, 118), isMine ? _sel : _btn);
+                GUI.Label(new Rect(76, y + 14, 850, 44), p.Free ? "FREE PLACE" : string.IsNullOrEmpty(p.Cafe) ? "New cafe" : Short(p.Cafe, 34), _head);
+                GUI.Label(new Rect(76, y + 66, 850, 40), p.Free ? "Place " + (i + 1) : (isMine ? "Yours" : Short(p.OwnerName, 24)) + "   <color=#7dff8a>$" + p.Money.ToString("N0", CultureInfo.InvariantCulture) + "</color>   Day " + p.Day, _dim);
+                string label = isMine ? "CONTINUE" : p.Free ? "TAKE IT" : "TAKEN";
+                bool can = !net.Waiting && (isMine || p.Free && !mine && _newName.Trim().Length > 0);
+                if (B(new Rect(1030, y + 27, 254, 64), label, can ? _big : _button, can)) net.Claim(i, _newName.Trim(), _rich);
+                y += 130;
+            }
+            if (!mine)
+            {
+                GUI.Label(new Rect(50, y + 14, 300, 50), "NAME YOUR CAFE", _head);
+                _newName = GUI.TextField(new Rect(360, y + 10, 420, 58), _newName, 24, _field);
+                if (B(new Rect(800, y + 10, 510, 58), (_rich ? "[X]" : "[  ]") + "  Start with $20,000", _button, true)) _rich = !_rich;
+            }
+            if (net.Waiting) GUI.Label(new Rect(50, y + 90, 1260, 40), "Opening your place...", _text);
+            else if (net.Problem != "") GUI.Label(new Rect(50, y + 90, 1260, 40), "<color=#ff7b7b>" + net.Problem + "</color>", _text);
         }
 
         void Go(string slot, string newName)
@@ -720,6 +773,12 @@ namespace CafeTogether
                     if (!m.Me && B(new Rect(500, y + 21, 144, 54), "VISIT", _big, m.World != 0 && !S.Visiting)) { S.Visit(m); return; }
                     y += 106;
                 }
+                foreach (var p in PlaceNet.I.Places.Where(q => q.Free || !S.Members.Any(m => m.Id.m_SteamID == q.Owner)).ToList())
+                {
+                    GUI.DrawTexture(new Rect(50, y, 610, 56), _btn);
+                    GUI.Label(new Rect(72, y, 560, 56), p.Free ? "<color=#8a8a8a>Free place</color>" : Short(p.OwnerName, 18) + "   <color=#8a8a8a>" + Short(p.Cafe, 20) + ", away</color>", _text);
+                    y += 64;
+                }
                 if (S.Members.Count == 0) GUI.Label(new Rect(50, y, 610, 60), "Setting up your group...", _dim);
                 if (S.Visiting && B(new Rect(50, 640, 610, 66), "BACK TO MY CAFE", _big, true)) { S.ComeBack(); return; }
             }
@@ -736,7 +795,7 @@ namespace CafeTogether
             {
                 GUI.Label(new Rect(50, y, 610, 70), "You're playing alone. Open your cafe to let friends in.", _text);
                 if (B(new Rect(50, y + 85, 610, 66), "SHARE THIS CAFE", _big, true)) { S.Mode = PlayMode.Shared; M.HostSteam(); }
-                if (B(new Rect(50, y + 165, 610, 66), "OWN CAFES GROUP", _big, true)) { S.Mode = PlayMode.Own; M.HostSteam(); }
+                if (B(new Rect(50, y + 165, 610, 66), "OWN CAFES GROUP", _big, true)) { S.PlaceCount = PlaceBook.Max; S.Mode = PlayMode.Own; M.HostSteam(); }
             }
 
             var target = S.InviteTarget;
@@ -840,11 +899,18 @@ namespace CafeTogether
             if (id == Session.I.Group) return false;
             if (r.m_EChatRoomEnterResponse != 1) { Session.I.JoinFailed(); return true; }
             if (SteamMatchmaking.GetLobbyOwner(id) == SteamUser.GetSteamID()) return false;
-            if (SteamMatchmaking.GetLobbyData(id, "ct_mode") != "own") return true;
+            if (SteamMatchmaking.GetLobbyData(id, "ct_mode") != "city") return true;
             if (Session.InMenu && !Session.M.Online) Session.I.JoinedGroup(id);
             else SteamMatchmaking.LeaveLobby(id);
             return false;
         }
+
+        // --- places ---
+        [HarmonyPatch(typeof(CoopSaves), "NewFile"), HarmonyPostfix]
+        static void PlaceFile(ref string __result) { if (PlaceNet.I.CreatingPlace) __result = PlaceNet.I.MyFile; }
+
+        [HarmonyPatch(typeof(CoopSaves), "SaveCurrentTo"), HarmonyPostfix]
+        static void PlaceSaved(string file) { PlaceNet.I.Saved(file); }
 
         // --- leaving ---
         [HarmonyPatch(typeof(PauseMenu), "OnLeave"), HarmonyPrefix]
@@ -931,82 +997,4 @@ namespace CafeTogether
         }
     }
 
-#if TEST
-    // Drives the add-on by itself and saves screenshots. Not part of the normal build.
-    class SelfTest : MonoBehaviour
-    {
-        string _dir;
-        void Start() { _dir = Environment.GetEnvironmentVariable("CT_TEST_DIR") ?? System.IO.Path.Combine(Paths.ConfigPath, "ct_test"); System.IO.Directory.CreateDirectory(_dir); StartCoroutine(Run()); }
-        void Say(string s) { CafeTogetherPlugin.Log.LogMessage("[TEST] " + s); }
-        IEnumerator Shot(string n) { yield return new WaitForSecondsRealtime(1f); ScreenCapture.CaptureScreenshot(System.IO.Path.Combine(_dir, n + ".png")); yield return new WaitForSecondsRealtime(1f); }
-        IEnumerator Until(Func<bool> f, float max, string what)
-        {
-            float end = Time.realtimeSinceStartup + max;
-            while (!f() && Time.realtimeSinceStartup < end) yield return null;
-            Say((f() ? "OK " : "FAIL ") + what);
-        }
-        string State() { return "cafe=" + PlayerPrefs.GetString("cafename") + " money=" + PlayerPrefs.GetFloat("money") + " gamestart=" + PlayerPrefs.GetInt("gamestart") + " slot=" + CoopSaves.Active + " pending=" + SaveTransfer.RestorePending; }
-
-        IEnumerator Run()
-        {
-            yield return Until(() => Session.InMenu && FindObjectOfType<MenuManager>() != null && CoopManager.SteamReady, 60, "main menu and Steam");
-            yield return new WaitForSecondsRealtime(1f);
-            Say("before: " + State());
-            Screens.I.TestPage("Join"); yield return Shot("menu_Join");
-            Session.I.OpenToFriends = false;
-
-            Session.I.Mode = PlayMode.Own;
-            Session.I.AutoInvite = true;
-            MainMenu.LobbyOpen = false;
-            Session.I.StartCafe(null, "CT Test", true);
-            yield return Until(() => CoopManager.InGame && Session.M.IsHost, 120, "own cafe is open");
-            yield return Until(() => Session.I.InGroup, 40, "group made");
-            Say((!Screens.I.PanelOpen ? "OK" : "FAIL") + " panel waits for the welcome window");
-            FindObjectOfType<GameTipsManager>().WelComeToGameTipsClose();
-            yield return Until(() => Screens.I.PanelOpen, 10, "invite panel opened by itself");
-            yield return Until(() => Session.I.Members.Count == 1 && Session.I.Members[0].World != 0, 20, "my cafe is listed");
-            Say("in cafe: " + State());
-            yield return Shot("panel_own");
-            Screens.I.ClosePanel(true);
-            yield return new WaitForSecondsRealtime(1f);
-            Say((Cursor.lockState == CursorLockMode.Locked && !PlayerMotorFunction.Instance.freezed ? "OK" : "FAIL") + " control given back");
-            yield return Shot("game");
-
-            // Visit a cafe that does not exist: must end up back in my own cafe.
-            string slot = CoopSaves.Active;
-            Session.I.Visit(new Member { Name = "Nobody", World = Session.WorldLobby.m_SteamID + 12345 });
-            yield return Until(() => Session.InMenu, 30, "travelled through menu");
-            yield return new WaitForSecondsRealtime(1f);
-            Say("in menu: " + State());
-            yield return Until(() => CoopManager.InGame && Session.M.IsHost && !Session.I.Visiting, 120, "came home after a failed visit");
-            Say((CoopSaves.Active == slot ? "OK" : "FAIL") + " same cafe slot; " + State());
-            yield return new WaitForSecondsRealtime(3f);
-            Say("group kept: " + Session.I.InGroup + " members=" + Session.I.Members.Count);
-
-            var tips = FindObjectOfType<GameTipsManager>();
-            tips.pausePanel.SetActive(true);
-            yield return Shot("pause");
-            tips.YesMenuButton();
-            yield return Until(() => Session.InMenu, 30, "back at main menu");
-            yield return new WaitForSecondsRealtime(3f);
-            Say((!Session.I.InGroup && !Session.M.Online ? "OK" : "FAIL") + " group closed");
-            Say("after: " + State());
-            Session.I.AutoInvite = true;
-            Session.I.StartCafe(slot, null, false);
-            yield return Until(() => CoopManager.InGame && Session.M.IsHost, 120, "same cafe mode is open");
-            yield return Until(() => Screens.I.PanelOpen, 10, "invite panel in same cafe mode");
-            Say((Session.WorldLobby.IsValid() && !Session.I.InGroup && Session.I.InviteTarget == Session.WorldLobby ? "OK" : "FAIL") + " invites go to the shared cafe; " + State());
-            yield return Shot("panel_shared");
-            Screens.I.ClosePanel(true);
-            FindObjectOfType<GameTipsManager>().YesMenuButton();
-            yield return Until(() => Session.InMenu && !Session.M.Online, 30, "back at main menu again");
-            yield return new WaitForSecondsRealtime(1f);
-            Say("end: " + State());
-            CoopSaves.Delete(slot);
-            Say("DONE");
-            yield return new WaitForSecondsRealtime(1f);
-            Application.Quit();
-        }
-    }
-#endif
 }

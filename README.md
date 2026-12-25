@@ -5,7 +5,10 @@ A multiplayer add-on for **Internet Cafe Simulator** (the first game, on Steam).
 ## What it does
 
 - **Same cafe:** everyone works in one cafe and shares the money, customers and work.
-- **Own cafes:** each player runs their own cafe and save in a shared group. See everyone's money and day, and press VISIT to go to a friend's cafe.
+- **Own cafes:** one city with a cafe for everyone. The host picks 1 to 3 places for friends, like cabins in Stardew Valley.
+  - A friend who joins picks a free place and names their cafe. It is saved in the host's save under their name, so they can come back and press CONTINUE.
+  - Each place has its own shop front in the city, with the cafe's name on the sign and a lit window when it's open. Press **E** at the door to visit.
+  - You see friends walking in the streets, and everyone's money and day in the F8 panel.
 - **Invite from inside the game:** press **F8** for your Steam friends, each with an INVITE button.
 - **Join easily:** accept in Steam, press **F9** on the pop-up, or pick a friend from JOIN A FRIEND.
 - English text for ICSCoop's messages and buttons.
@@ -23,8 +26,11 @@ Start the game from Steam and click **MULTIPLAYER** on the main menu.
 ## Good to know
 
 - Up to 4 players.
-- In "own cafes", each cafe is its own world. You only see each other while visiting, and your own cafe pauses while you're away.
-- Version 0.1.0 was tested on one PC. Joining, inviting and visiting between two players still need a real test.
+- Everyone in the group needs the same version of this mod.
+- In "own cafes", each cafe still runs as its own world behind its door, with the game's normal cafe layout inside. Your own cafe pauses while you visit someone.
+- The host can add places to a save later. A place someone has taken is never removed.
+- Places are kept in `BepInEx\config\CafeTogether` on the host's PC. Friends can only continue their place while the host is playing.
+- Version 0.2.0 was tested on one PC with simulated friends. Joining, inviting, visiting and saving places between two real players still need a real test.
 
 ## Build
 
