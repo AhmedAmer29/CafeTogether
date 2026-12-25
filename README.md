@@ -16,7 +16,7 @@ Every player needs all three:
 
 1. [BepInEx 5.4 (win x64)](https://github.com/BepInEx/BepInEx/releases), unzipped into the game's `windows_content` folder, next to `Internet Cafe Simulator.exe`.
 2. [ICSCoop 1.5.3](https://www.nexusmods.com/internetcafesimulator/mods/2), with its `ICSCoop` folder placed in `windows_content\BepInEx\plugins`.
-3. `CafeTogether-x.y.z.zip` from this repo's Releases, unzipped into `windows_content`.
+3. `CafeTogether-x.y.z.zip` from this repo's Releases, with its `CafeTogether` folder placed in `windows_content\BepInEx\plugins`. The zip holds only this mod.
 
 Start the game from Steam and click **MULTIPLAYER** on the main menu.
 
