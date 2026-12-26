@@ -2,13 +2,16 @@
 
 A multiplayer add-on for **Internet Cafe Simulator** (the first game, on Steam). It gives the co-op mod ICSCoop a new English menu, makes hosting and joining work purely through Steam, and adds a mode where everyone runs their own cafe.
 
+![Cafe Street, a friend's cafe and its inside](pictures/cafe-street.jpg)
+
 ## What it does
 
 - **Same cafe:** everyone works in one cafe and shares the money, customers and work.
 - **Own cafes:** one city with a cafe for everyone. The host picks 1 to 3 places for friends, like cabins in Stardew Valley.
   - A friend who joins picks a free place and names their cafe. It is saved in the host's save under their name, so they can come back and press CONTINUE.
-  - Each place has its own shop front in the city, with the cafe's name on the sign and a lit window when it's open. Press **E** at the door to visit.
-  - You see friends walking in the streets, and everyone's money and day in the F8 panel.
+  - The city has a new street, **Cafe Street**, through the passage at the south end. Every friend's cafe stands there as a full copy of the real cafe building, with its name over the door.
+  - Walk in and look around: you see their furniture, posters, wall colours, bought rooms, rubbish and customers. Press **E** at the front desk to work there with them.
+  - You see friends walking in the streets and in the cafes, and everyone's money and day in the F8 panel.
 - **Invite from inside the game:** press **F8** for your Steam friends, each with an INVITE button.
 - **Join easily:** accept in Steam, press **F9** on the pop-up, or pick a friend from JOIN A FRIEND.
 - English text for ICSCoop's messages and buttons.
@@ -27,10 +30,11 @@ Start the game from Steam and click **MULTIPLAYER** on the main menu.
 
 - Up to 4 players.
 - Everyone in the group needs the same version of this mod.
-- In "own cafes", each cafe still runs as its own world behind its door, with the game's normal cafe layout inside. Your own cafe pauses while you visit someone.
+- In "own cafes", each cafe still runs as its own world on its owner's PC. On Cafe Street you can look around in it. To use things there, press E at the desk, which loads you into their world. Your own cafe pauses while you do that.
+- A cafe is locked while its owner isn't playing.
 - The host can add places to a save later. A place someone has taken is never removed.
 - Places are kept in `BepInEx\config\CafeTogether` on the host's PC. Friends can only continue their place while the host is playing.
-- Version 0.2.0 was tested on one PC with simulated friends. Joining, inviting, visiting and saving places between two real players still need a real test.
+- Version 0.3.0 was tested on one PC with simulated friends. How Cafe Street looks and runs between two real players still needs a real test.
 
 ## Build
 

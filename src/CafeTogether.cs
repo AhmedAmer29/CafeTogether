@@ -16,10 +16,11 @@ using UnityEngine.SceneManagement;
 namespace CafeTogether
 {
     // Add-on for the ICSCoop mod. It does not change ICSCoop's own file.
-    [BepInPlugin("ahmed.cafetogether", "Cafe Together", "0.2.0")]
+    [BepInPlugin("ahmed.cafetogether", "Cafe Together", Version)]
     [BepInDependency("com.icscoop.multiplayer")]
     public class CafeTogetherPlugin : BaseUnityPlugin
     {
+        public const string Version = "0.3.0";
         public static ManualLogSource Log;
 
         void Awake()
@@ -31,12 +32,12 @@ namespace CafeTogether
             go.AddComponent<Session>();
             go.AddComponent<Screens>();
             go.AddComponent<PlaceNet>();
-            go.AddComponent<Storefronts>();
+            go.AddComponent<CafeStreet>();
 #if TEST
             go.AddComponent<SelfTest>();
 #endif
             Harmony.CreateAndPatchAll(typeof(Hooks), "ahmed.cafetogether");
-            Log.LogInfo("Cafe Together 0.2.0 loaded.");
+            Log.LogInfo("Cafe Together " + Version + " loaded.");
         }
     }
 
@@ -234,6 +235,7 @@ namespace CafeTogether
                 Push("world", open ? WorldLobby.m_SteamID.ToString() : "0");
                 Push("state", open ? "open" : "loading");
             }
+            Push("ver", CafeTogetherPlugin.Version);
 
             var list = new List<Member>();
             var me = SteamUser.GetSteamID();
@@ -248,6 +250,9 @@ namespace CafeTogether
                 int.TryParse(SteamMatchmaking.GetLobbyMemberData(Group, id, "day"), out m.Day);
                 ulong.TryParse(SteamMatchmaking.GetLobbyMemberData(Group, id, "world"), out m.World);
                 list.Add(m);
+                // Older versions can't show the cafes on Cafe Street.
+                if (!m.Me && m.World != 0 && SteamMatchmaking.GetLobbyMemberData(Group, id, "ver") != CafeTogetherPlugin.Version && _oldTold.Add(id.m_SteamID))
+                    M.Notify(m.Name + " has a different version of Cafe Together. Get the same one to see each other's cafes.");
             }
             foreach (var m in list)
                 if (!m.Me && Members.Count > 0 && !Members.Any(o => o.Id == m.Id)) M.Notify(m.Name + " joined your group. Press F8 to see everyone.");
@@ -262,6 +267,7 @@ namespace CafeTogether
             catch { return PlayerPrefs.GetFloat("money"); }
         }
 
+        readonly HashSet<ulong> _oldTold = new HashSet<ulong>();
         void Push(string key, string value)
         {
             if (!InGroup) return;

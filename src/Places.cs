@@ -82,6 +82,9 @@ namespace CafeTogether
 
         string DataFile(int i) { return Path.Combine(_dir, "place" + (i + 1) + ".bin"); }
         public byte[] Read(int i) { return File.Exists(DataFile(i)) ? File.ReadAllBytes(DataFile(i)) : null; }
+        string LookFile(int i) { return Path.Combine(_dir, "place" + (i + 1) + ".look"); }
+        public byte[] ReadLook(int i) { return File.Exists(LookFile(i)) ? File.ReadAllBytes(LookFile(i)) : null; }
+        public void WriteLook(int i, byte[] data) { Directory.CreateDirectory(_dir); Replace(LookFile(i), data); }
         public void Write(int i, byte[] data) { Directory.CreateDirectory(_dir); Replace(DataFile(i), data); }
 
         public static void Replace(string file, byte[] data)
@@ -99,7 +102,7 @@ namespace CafeTogether
         public static PlaceNet I;
         const int Channel = 9;
         const int MaxSave = 900 * 1024;
-        enum Kind : byte { Hello = 1, List, Claim, Grant, Deny, Save, Saved, Street }
+        enum Kind : byte { Hello = 1, List, Claim, Grant, Deny, Save, Saved, OldStreet, Look, Walk, Watch, People }
 
         // Host side
         public PlaceBook Book;
@@ -112,6 +115,13 @@ namespace CafeTogether
         public int Mine = -1;
         public string MyFile;
         public bool Waiting;
+        // How everyone's cafe looks, by owner.
+        public readonly Dictionary<ulong, Look> Looks = new Dictionary<ulong, Look>();
+        readonly Dictionary<ulong, byte[]> _lookData = new Dictionary<ulong, byte[]>();
+        readonly Dictionary<ulong, float> _watchers = new Dictionary<ulong, float>();
+        readonly Dictionary<ulong, float> _asked = new Dictionary<ulong, float>();
+        float _nextLook, _nextPeople;
+        byte[] _myLook;
         int _myRev, _sentRev, _savedRev;
         float _nextAsk, _nextSend, _nextStreet, _claimAt;
         string _newName;
@@ -138,6 +148,7 @@ namespace CafeTogether
             Known = Waiting = false;
             Mine = -1;
             MyFile = null;
+            Looks.Clear(); _lookData.Clear(); _watchers.Clear(); _asked.Clear(); _myLook = null;
             ClearWalkers();
         }
 
@@ -150,6 +161,18 @@ namespace CafeTogether
             Places = Book.List;
             BookId = Book.Id;
             Known = true;
+            for (int i = 0; i < Book.List.Count; i++)
+            {
+                if (Book.List[i].Free) continue;
+                var d = Book.ReadLook(i);
+                Look l = d == null ? null : Look.Unpack(d);
+                if (l == null && (d = Book.Read(i)) != null)
+                {
+                    try { l = Look.FromSave(d); d = l.Pack(); }
+                    catch (Exception e) { CafeTogetherPlugin.Log.LogWarning("Place " + (i + 1) + ": " + e.Message); l = null; }
+                }
+                if (l != null) { Looks[Book.List[i].Owner] = l; _lookData[Book.List[i].Owner] = d; }
+            }
         }
 
         void Update()
@@ -165,6 +188,8 @@ namespace CafeTogether
             if (IsGuest && !Known && now > _nextAsk) { _nextAsk = now + 2f; Send(S.HostId, Pack(Kind.Hello, null), true); }
             if (Waiting && now > _claimAt + 12f) { Waiting = false; Problem = "The host didn't answer. Try again."; }
             if (IsGuest && MyFile != null && _savedRev < _myRev && (_sentRev < _myRev || now > _nextSend)) { _nextSend = now + 10f; Upload(); }
+            TickLook(now);
+            TickPeople(now);
             TickStreet(now);
         }
 
@@ -206,17 +231,35 @@ namespace CafeTogether
         {
             var r = new BinaryReader(new MemoryStream(data), Encoding.UTF8);
             var kind = (Kind)r.ReadByte();
-            if (kind == Kind.Street) { OnStreet(from, r.ReadBytes(data.Length - 1)); return; }
+            if (kind == Kind.Walk) { OnWalk(from, r.ReadUInt64(), r.ReadBytes(data.Length - 9)); return; }
+            if (kind == Kind.Watch) { if (_watchers.Count < 8 || _watchers.ContainsKey(from.m_SteamID)) _watchers[from.m_SteamID] = Time.realtimeSinceStartup; return; }
+            if (kind == Kind.People) { OnPeople(from, r); return; }
             if (IsHost)
             {
-                if (kind == Kind.Hello) Send(from, ListMsg(), true);
+                if (kind == Kind.Hello)
+                {
+                    Send(from, ListMsg(), true);
+                    foreach (var l in _lookData) Send(from, LookMsg(l.Key, l.Value), true);
+                }
+                else if (kind == Kind.Look)
+                {
+                    // Everyone may only describe their own cafe.
+                    r.ReadUInt64();
+                    int i = Book.List.FindIndex(q => q.Owner == from.m_SteamID);
+                    if (i < 0) return;
+                    var d = r.ReadBytes(data.Length - 9);
+                    if (!Keep(from.m_SteamID, d)) return;
+                    Book.WriteLook(i, d);
+                    foreach (var m in S.Members) if (!m.Me && m.Id != from) Send(m.Id, LookMsg(from.m_SteamID, d), true);
+                }
                 else if (kind == Kind.Claim) OnClaim(from, r);
                 else if (kind == Kind.Save) OnSave(from, r);
                 return;
             }
             // Only the host may tell us about places.
             if (!S.InGroup || from != S.HostId) return;
-            if (kind == Kind.List) OnList(r);
+            if (kind == Kind.Look) { ulong o = r.ReadUInt64(); if (o != SteamUser.GetSteamID().m_SteamID) Keep(o, r.ReadBytes(data.Length - 9)); }
+            else if (kind == Kind.List) OnList(r);
             else if (kind == Kind.Grant) OnGrant(r);
             else if (kind == Kind.Deny) { Waiting = false; Problem = r.ReadString(); }
             else if (kind == Kind.Saved) { int i = r.ReadInt32(), rev = r.ReadInt32(); if (i == Mine) _savedRev = Math.Max(_savedRev, rev); }
@@ -379,13 +422,9 @@ namespace CafeTogether
 
         // ---------- the streets ----------
 
-        // The big cafe building is every player's own cafe, so whoever is inside it is not "in the street".
-        internal static bool InsideCafe(Vector3 p)
-        {
-            float x = p.x - 54f, z = p.z - 117.4f;
-            float along = -0.28f * x + 0.96f * z, across = 0.96f * x + 0.28f * z;
-            return along > 0f && across > -15f && across < 4.5f;
-        }
+        // Everyone's own cafe is the big building in their own city, and a copy on Cafe Street in the others' cities.
+        // So a position is sent together with whose cafe it is in (0 is the street), and placed again on arrival.
+        internal static bool InsideCafe(Vector3 p) { return Look.Inside(p); }
 
         void TickStreet(float now)
         {
@@ -394,21 +433,37 @@ namespace CafeTogether
             foreach (var id in _walkers.Where(w => now - w.Value.LastAt > 2.5f || w.Value.Root == null).Select(w => w.Key).ToList()) { _walkers[id].Destroy(); _walkers.Remove(id); }
             if (now < _nextStreet || S.Members.Count < 2) return;
             _nextStreet = now + 0.1f;
-            var st = AvatarState.Capture();
-            if (!st.HasValue || InsideCafe(st.Value.Pos)) return;
-            var v = st.Value;
-            v.HeldSlot = -1;
-            var inner = v.Write(new Writer((Msg)4)).Done();
-            var msg = Pack(Kind.Street, w => w.Write(inner));
-            foreach (var m in S.Members) if (!m.Me && m.State == "open") Send(m.Id, msg, false);
+            var msg = WalkMsg();
+            if (msg != null) foreach (var m in S.Members) if (!m.Me && m.State == "open") Send(m.Id, msg, false);
         }
 
-        internal void OnStreet(CSteamID from, byte[] data)
+        internal byte[] WalkMsg()
+        {
+            var st = AvatarState.Capture();
+            if (!st.HasValue) return null;
+            var v = st.Value;
+            v.HeldSlot = -1;
+            ulong zone = 0;
+            var copy = CafeStreet.I.Around(v.Pos);
+            if (InsideCafe(v.Pos)) zone = SteamUser.GetSteamID().m_SteamID;
+            else if (copy != null && copy.Shows != 0) { zone = copy.Shows; v.Pos = copy.In(v.Pos); v.Yaw -= copy.YawOut; }
+            var inner = v.Write(new Writer((Msg)4)).Done();
+            return Pack(Kind.Walk, w => { w.Write(zone); w.Write(inner); });
+        }
+
+        internal void OnWalk(CSteamID from, ulong zone, byte[] data)
         {
             if (!CoopManager.InGame || S.Visiting) return;
             // While they visit this cafe, the co-op mod already shows them.
             var r = new Reader(data);
             var st = AvatarState.Read(r);
+            if (zone != 0 && zone != SteamUser.GetSteamID().m_SteamID)
+            {
+                var copy = CafeStreet.I.Of(zone);
+                if (copy == null) return;
+                st.Pos = copy.Out(st.Pos);
+                st.Yaw += copy.YawOut;
+            }
             RemotePlayer p;
             if (!_walkers.TryGetValue(from.m_SteamID, out p) || p.Root == null)
             {
@@ -416,6 +471,106 @@ namespace CafeTogether
                 _walkers[from.m_SteamID] = p;
             }
             p.SetState(st);
+        }
+        internal IEnumerable<Vector3> WalkerSpots() { return _walkers.Values.Where(w => w.Root != null).Select(w => w.Root.transform.position); }
+
+        // ---------- how the cafes look ----------
+
+        static byte[] LookMsg(ulong owner, byte[] d) { return Pack(Kind.Look, w => { w.Write(owner); w.Write(d); }); }
+
+        bool Keep(ulong owner, byte[] d)
+        {
+            if (d.Length > 100 * 1024 || Looks.Count > 16) return false;
+            var l = Look.Unpack(d);
+            if (l == null) return false;
+            Looks[owner] = l;
+            _lookData[owner] = d;
+            return true;
+        }
+
+        void TickLook(float now)
+        {
+            if (now < _nextLook) return;
+            _nextLook = now + 3f;
+            if (!CoopManager.InGame || S.Visiting || !Session.M.IsHost || !Known) return;
+            var d = Look.Capture().Pack();
+            if (_myLook != null && d.SequenceEqual(_myLook)) return;
+            _myLook = d;
+            ulong me = SteamUser.GetSteamID().m_SteamID;
+            Keep(me, d);
+            var msg = LookMsg(me, d);
+            if (!IsHost) Send(S.HostId, msg, true);
+            else foreach (var m in S.Members) if (!m.Me) Send(m.Id, msg, true);
+        }
+
+        // ---------- customers, only for friends who are close enough to see them ----------
+
+        internal void Watch(CSteamID owner)
+        {
+            float t;
+            float now = Time.realtimeSinceStartup;
+            if (_asked.TryGetValue(owner.m_SteamID, out t) && now < t) return;
+            _asked[owner.m_SteamID] = now + 1.5f;
+            Send(owner, Pack(Kind.Watch, null), true);
+        }
+
+        static readonly System.Reflection.PropertyInfo NpcList = HarmonyLib.AccessTools.Property(typeof(CoopManager), "Npcs");
+        static readonly Type NpcType = HarmonyLib.AccessTools.Inner(typeof(CoopManager), "Npc");
+        static readonly System.Reflection.FieldInfo NpcAi = HarmonyLib.AccessTools.Field(NpcType, "Ai"), NpcAnim = HarmonyLib.AccessTools.Field(NpcType, "Anim");
+        static List<object> Npcs() { return ((System.Collections.IEnumerable)NpcList.GetValue(Session.M, null)).Cast<object>().ToList(); }
+
+        void TickPeople(float now)
+        {
+            if (now < _nextPeople) return;
+            _nextPeople = now + 0.15f;
+            if (_watchers.Count == 0 || !CoopManager.InGame || S.Visiting || !Session.M.IsHost) return;
+            foreach (var w in _watchers.Where(q => now - q.Value > 5f).Select(q => q.Key).ToList()) _watchers.Remove(w);
+            var msg = PeopleMsg();
+            foreach (var w in _watchers.Keys) Send(new CSteamID(w), msg, false);
+        }
+
+        internal byte[] PeopleMsg()
+        {
+            var all = Npcs();
+            return Pack(Kind.People, w =>
+            {
+                int n = 0;
+                for (int i = 0; i < all.Count && i < 255 && n < 30; i++)
+                {
+                    var ai = NpcAi.GetValue(all[i]) as Behaviour;
+                    if (ai == null || !ai.gameObject.activeInHierarchy || !InsideCafe(ai.transform.position)) continue;
+                    var an = NpcAnim.GetValue(all[i]) as Animator;
+                    if (an != null && !an.enabled) continue;
+                    int hash = 0, bools = 0; float time = 0;
+                    if (an != null && an.isActiveAndEnabled && an.runtimeAnimatorController != null)
+                    {
+                        var st = an.GetCurrentAnimatorStateInfo(0);
+                        hash = st.fullPathHash; time = st.normalizedTime;
+                        int b = 0;
+                        foreach (var a in an.parameters) if (a.type == AnimatorControllerParameterType.Bool && b < 30) { if (an.GetBool(a.nameHash)) bools |= 1 << b; b++; }
+                    }
+                    var p = ai.transform.position;
+                    w.Write((byte)i); w.Write(p.x); w.Write(p.y); w.Write(p.z); w.Write(ai.transform.eulerAngles.y); w.Write(hash); w.Write(time); w.Write(bools);
+                    n++;
+                }
+            });
+        }
+
+        internal void OnPeople(CSteamID from, BinaryReader r)
+        {
+            if (!CoopManager.InGame || S.Visiting) return;
+            var copy = CafeStreet.I.Of(from.m_SteamID);
+            if (copy == null) return;
+            var all = Npcs();
+            for (int n = 0; n < 30 && r.BaseStream.Position + 29 <= r.BaseStream.Length; n++)
+            {
+                int i = r.ReadByte();
+                var pos = new Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
+                float yaw = r.ReadSingle(); int hash = r.ReadInt32(); float time = r.ReadSingle(); int bools = r.ReadInt32();
+                if (i >= all.Count || !InsideCafe(pos) || float.IsNaN(yaw) || float.IsNaN(time) || float.IsInfinity(yaw) || float.IsInfinity(time)) continue;
+                var ai = NpcAi.GetValue(all[i]) as Behaviour;
+                if (ai != null) copy.Customer(i, ai, pos, yaw, hash, Mathf.Abs(time), bools);
+            }
         }
 
         internal int Walkers { get { return _walkers.Count; } }
@@ -427,46 +582,46 @@ namespace CafeTogether
         }
     }
 
-    // The shop fronts in the city, one per place.
-    public class Storefronts : MonoBehaviour
+    // Cafe Street, and what to do at each friend's cafe.
+    public class CafeStreet : MonoBehaviour
     {
-        public static Storefronts I;
+        public static CafeStreet I;
 
-        class Front
-        {
-            public GameObject Root;
-            public TextMesh Name, Sub;
-            public Renderer Window;
-            public Light Lamp;
-            public Vector3 Door;
-        }
-
-        // Measured flat walls with walkable ground in front: position, direction the wall faces.
-        static readonly Vector3[] Spots = { new Vector3(64.5f, -3f, 121.6f), new Vector3(27.8f, -2.9f, 90f), new Vector3(79f, -0.1f, 88.7f) };
-        static readonly Vector3[] Faces = { Vector3.right, Vector3.forward, Vector3.right };
-        static readonly Color[] Paint = { new Color(0.10f, 0.33f, 0.36f), new Color(0.42f, 0.13f, 0.12f), new Color(0.35f, 0.26f, 0.08f) };
-
-        readonly List<Front> _fronts = new List<Front>();
+        GameObject _street;
+        readonly List<CafeCopy> _cafes = new List<CafeCopy>();
+        bool _building;
         Member _near;
-        bool _nearHome;
+        bool _nearHome, _told;
         string _hint = "";
         float _next;
         GUIStyle _style;
 
         void Awake() { I = this; }
+        internal List<CafeCopy> Cafes { get { return _cafes; } }
+        internal bool Ready { get { return _street != null && !_building && _cafes.Count == PlaceNet.I.Places.Count; } }
+        internal string Hint { get { return _hint; } }
+
+        // The copy that shows this player's cafe.
+        internal CafeCopy Of(ulong who) { return who == 0 ? null : _cafes.FirstOrDefault(c => c.Shows == who); }
+        internal CafeCopy Around(Vector3 p) { return _cafes.FirstOrDefault(c => Look.Inside(c.In(p))); }
 
         void Update()
         {
             bool want = CoopManager.InGame && Session.I.InGroup && PlaceNet.I.Known;
-            _fronts.RemoveAll(f => f.Root == null);
-            if (!want) { Clear(); return; }
-            if (_fronts.Count != PlaceNet.I.Places.Count)
-            {
-                Clear();
-                for (int i = 0; i < PlaceNet.I.Places.Count; i++) _fronts.Add(Build(i));
-                _next = 0f;
-            }
+            if (_street == null && _cafes.Count > 0) { foreach (var c in _cafes) c.Destroy(); _cafes.Clear(); }
+            if (!want) { Clear(); Rescue(); return; }
+            if (_street == null) Rescue();
+            if (!_building && (_street == null || _cafes.Count != PlaceNet.I.Places.Count)) StartCoroutine(Build());
+            if (_building) return;
             if (Time.realtimeSinceStartup > _next) { _next = Time.realtimeSinceStartup + 0.25f; Refresh(); }
+            var cam = Camera.main;
+            // The street can only be seen from the south of the city.
+            bool show = cam == null || cam.transform.position.z < 75f;
+            if (_street.activeSelf != show) { _street.SetActive(show); foreach (var c in _cafes) c.Top.SetActive(show); }
+            bool open = cam != null && show && ThroughPassage(cam.transform.position);
+            if (cam != null && cam != _seeing) { See(); if (open) { _seeing = cam; _sawBefore = cam.useOcclusionCulling; cam.useOcclusionCulling = false; } }
+            else if (_seeing != null && !open) See();
+            if (cam != null && show) foreach (var c in _cafes) c.Tick(cam.transform.position - Vector3.up * 1.6f, PlaceNet.I.WalkerSpots());
             if (_hint != "" && !Screens.I.PanelOpen && Input.GetKeyDown(KeyCode.E))
             {
                 if (_nearHome) Session.I.ComeBack();
@@ -474,16 +629,45 @@ namespace CafeTogether
             }
         }
 
-        // Whose cafe is behind front i. The big building always belongs to the owner of the world we are in,
-        // so the front with that owner's number leads to the host instead.
-        Member Behind(int i, out Place place)
+        // The game still counts the wall that is now the passage. On the street side of it that has to be off,
+        // or the city behind the passage is missing.
+        internal static bool ThroughPassage(Vector3 p) { return p.z < 54f && p.z > 44f && p.x > 52f && p.x < 65f && p.y < 20f; }
+        Camera _seeing;
+        bool _sawBefore;
+        void See() { if (_seeing != null) _seeing.useOcclusionCulling = _sawBefore; _seeing = null; }
+
+        // Spread over a few frames, so the game doesn't freeze for long.
+        System.Collections.IEnumerator Build()
+        {
+            _building = true;
+            // Cafes that are already there stay, someone may be standing in one.
+            while (_cafes.Count > PlaceNet.I.Places.Count) { _cafes[_cafes.Count - 1].Destroy(); _cafes.RemoveAt(_cafes.Count - 1); }
+            yield return null;
+            try { if (_street == null) _street = Street.Build(); }
+            catch (Exception e) { CafeTogetherPlugin.Log.LogError("Cafe Street: " + e); if (_street == null) _street = new GameObject("CafeTogether_Street"); }
+            for (int i = _cafes.Count; i < PlaceNet.I.Places.Count && i < Street.Doors.Length; i++)
+            {
+                yield return null;
+                if (_street == null || !CoopManager.InGame) break;
+                try { _cafes.Add(new CafeCopy(i)); }
+                catch (Exception e) { CafeTogetherPlugin.Log.LogError("Cafe " + (i + 1) + ": " + e); break; }
+            }
+            _building = false;
+            _next = 0f;
+            if (!_told && !Session.I.Visiting) { _told = true; Session.M.Notify("Your friends' cafes are on Cafe Street, at the south end of the city."); }
+        }
+
+        // Whose cafe is at place i. The big building always belongs to the owner of the world we are in,
+        // so the place with that owner's number leads to the host instead.
+        Member Behind(int i, out Place place, out ulong who)
         {
             var S = Session.I;
             place = PlaceNet.I.Places[i];
             ulong world = S.Visiting ? S.VisitId : SteamUser.GetSteamID().m_SteamID;
-            ulong who = place.Owner;
-            if (who != 0 && who == world) { who = S.HostId.m_SteamID; place = null; }
-            return who == 0 ? null : S.Members.FirstOrDefault(m => m.Id.m_SteamID == who);
+            ulong id = place.Owner;
+            if (id != 0 && id == world) { id = S.HostId.m_SteamID; place = null; }
+            who = id;
+            return id == 0 ? null : S.Members.FirstOrDefault(m => m.Id.m_SteamID == id);
         }
 
         void Refresh()
@@ -493,144 +677,73 @@ namespace CafeTogether
             _nearHome = false;
             _hint = "";
             var cam = Camera.main;
-            for (int i = 0; i < _fronts.Count; i++)
+            for (int i = 0; i < _cafes.Count && i < PlaceNet.I.Places.Count; i++)
             {
-                var f = _fronts[i];
+                var c = _cafes[i];
                 Place p;
-                var m = Behind(i, out p);
-                string name, sub;
-                bool open = false;
-                if (m != null)
-                {
-                    open = m.World != 0 || m.Me;
-                    name = string.IsNullOrEmpty(m.Cafe) ? m.Name + "'s Cafe" : m.Cafe;
-                    sub = m.Name + (open ? "  -  OPEN" : "  -  CLOSED");
-                }
-                else if (p != null && p.Free) { name = "FREE PLACE"; sub = "Invite a friend (F8)"; }
-                else if (p != null) { name = p.Cafe == "" ? p.OwnerName + "'s Cafe" : p.Cafe; sub = p.OwnerName + "  -  AWAY"; }
-                else { name = "CLOSED"; sub = "The host is away"; }
-                Fit(f.Name, name, 22);
-                Fit(f.Sub, sub, 34);
-                f.Window.material.color = open ? new Color(1f, 0.82f, 0.5f) : new Color(0.07f, 0.08f, 0.1f);
-                f.Lamp.intensity = open ? 1.6f : 0.7f;
+                ulong who;
+                var m = Behind(i, out p, out who);
+                Look look;
+                PlaceNet.I.Looks.TryGetValue(who, out look);
+                bool here = m != null && (m.World != 0 || m.Me);
+                string name = m != null && !string.IsNullOrEmpty(m.Cafe) ? m.Cafe : p != null && p.Cafe != "" ? p.Cafe : look != null && look.Name != "" ? look.Name : who != 0 ? (m != null ? m.Name : p != null ? p.OwnerName : "") + "'s Cafe" : "For Rent";
+                bool canEnter = look != null && (here || m != null);
+                c.Show(who, look, Clean(name), here && (look == null || look.Open), canEnter);
 
-                if (cam == null || (cam.transform.position - f.Door - Vector3.up * 1.6f).magnitude > 2.4f) continue;
-                if (m != null && m.Me) { _nearHome = true; _hint = "E   Back to my cafe"; }
-                else if (S.Visiting) _hint = "Go back to your own cafe first (F8)";
-                else if (m != null && open) { _near = m; _hint = "E   Visit " + m.Name; }
-                else _hint = p != null && p.Free ? "This place is free. Press F8 to invite a friend." : "Nobody is home right now";
+                if (cam == null) continue;
+                var eye = cam.transform.position;
+                float d = (eye - Street.Doors[i] - Vector3.up * 1.6f).magnitude;
+                bool inside = Look.Inside(c.In(eye - Vector3.up * 1.4f));
+                if (d > 60f && !inside) continue;
+                if (d < 40f && here && !m.Me && !S.Visiting) PlaceNet.I.Watch(m.Id);
+                if (m != null && m.Me) { if (d < 3.4f || inside) { _nearHome = S.Visiting; _hint = S.Visiting ? "E   Back to my cafe" : ""; } continue; }
+                if (inside)
+                {
+                    if ((eye - c.Out(DeskAt)).magnitude > 2.6f) continue;
+                    if (S.Visiting) _hint = "Go back to your own cafe first (F8)";
+                    else if (here) { _near = m; _hint = "E   Work here with " + m.Name; }
+                    continue;
+                }
+                if (d > 4f) continue;
+                if (here || m != null) _hint = canEnter ? name + ", run by " + m.Name + ". Come in!" : m.Name + " is just opening up...";
+                else if (p != null && p.Free) _hint = "This cafe is free. Press F8 to invite a friend.";
+                else _hint = p != null ? p.OwnerName + " is away. The cafe is locked." : "The host is away. The cafe is locked.";
             }
         }
+        // The front desk in the real cafe.
+        internal static readonly Vector3 DeskAt = new Vector3(51.6f, -1.4f, 121.4f);
 
-        static void Fit(TextMesh t, string s, int max)
+        static string Clean(string s)
         {
             s = (s ?? "").Replace("<", "").Replace(">", "");
-            if (s.Length > max) s = s.Substring(0, max - 1) + "…";
-            if (t.text != s) t.text = s;
+            return s.Length > 24 ? s.Substring(0, 23) + "…" : s;
         }
 
-        void Clear()
+        // Without the street there is no ground there. Puts the player back in the city.
+        internal void Rescue()
         {
-            foreach (var f in _fronts) if (f.Root != null) Destroy(f.Root);
-            _fronts.Clear();
+            if (!CoopManager.InGame || Camera.main == null) return;
+            var p = Camera.main.transform.position;
+            if (p.x > Street.East || p.z > Street.North) return;
+            var body = Camera.main.GetComponentInParent<CharacterController>();
+            if (body == null) return;
+            bool on = body.enabled;
+            body.enabled = false;
+            body.transform.position = new Vector3(70f, 0.3f, 51.5f);
+            body.enabled = on;
+        }
+
+        internal void Clear()
+        {
+            _hint = "";
             _near = null;
             _nearHome = false;
-            _hint = "";
-        }
-
-        static Shader _lit;
-        static Material Lit(Color c)
-        {
-            if (_lit == null)
-            {
-                var sign = FindObjectOfType<DoorSign>();
-                _lit = Shader.Find("Standard");
-                if (_lit == null && sign != null) _lit = sign.GetComponentInChildren<Renderer>().sharedMaterial.shader;
-            }
-            var m = new Material(_lit) { color = c };
-            if (m.HasProperty("_Glossiness")) m.SetFloat("_Glossiness", 0.25f);
-            return m;
-        }
-
-        static Renderer Box(Transform root, string name, Vector3 at, Vector3 size, Material mat, bool solid)
-        {
-            var g = GameObject.CreatePrimitive(PrimitiveType.Cube);
-            g.name = name;
-            g.transform.SetParent(root, false);
-            g.transform.localPosition = at;
-            g.transform.localScale = size;
-            if (!solid) Destroy(g.GetComponent<Collider>());
-            var r = g.GetComponent<Renderer>();
-            r.sharedMaterial = mat;
-            return r;
-        }
-
-        static TextMesh Text(Transform root, Vector3 at, float size, Color c)
-        {
-            var g = new GameObject("text");
-            g.transform.SetParent(root, false);
-            g.transform.localPosition = at;
-            // TextMesh reads from behind its forward direction.
-            g.transform.localRotation = Quaternion.Euler(0, 180, 0);
-            var t = g.AddComponent<TextMesh>();
-            var font = MainMenu.GameFont ?? Resources.GetBuiltinResource<Font>("Arial.ttf");
-            t.font = font;
-            t.fontSize = 64;
-            t.characterSize = size;
-            t.anchor = TextAnchor.MiddleCenter;
-            t.color = c;
-            g.GetComponent<MeshRenderer>().sharedMaterial = font.material;
-            return t;
-        }
-
-        static Front Build(int i)
-        {
-            var f = new Front { Root = new GameObject("CafeTogether_Place" + (i + 1)) };
-            var t = f.Root.transform;
-            t.position = Spots[i];
-            t.rotation = Quaternion.LookRotation(Faces[i]);
-            f.Door = Spots[i] + Faces[i] * 0.6f + t.right * 0.85f;
-            var paint = Lit(Paint[i]);
-            var trim = Lit(Paint[i] * 0.45f);
-            var dark = Lit(new Color(0.05f, 0.05f, 0.06f));
-            var brass = Lit(new Color(0.8f, 0.62f, 0.25f));
-
-            Box(t, "back", new Vector3(0, 1.5f, 0.1f), new Vector3(3.6f, 3.4f, 0.3f), paint, true);
-            Box(t, "base", new Vector3(-0.6f, 0.3f, 0.28f), new Vector3(2.1f, 0.7f, 0.12f), trim, false);
-            Box(t, "pillarL", new Vector3(-1.72f, 1.5f, 0.3f), new Vector3(0.18f, 3.4f, 0.18f), trim, false);
-            Box(t, "pillarR", new Vector3(1.72f, 1.5f, 0.3f), new Vector3(0.18f, 3.4f, 0.18f), trim, false);
-            // Door
-            Box(t, "doorFrame", new Vector3(0.95f, 1.08f, 0.27f), new Vector3(1.12f, 2.24f, 0.08f), trim, false);
-            Box(t, "door", new Vector3(0.95f, 1.04f, 0.31f), new Vector3(0.94f, 2.08f, 0.06f), dark, false);
-            Box(t, "handle", new Vector3(0.6f, 1.02f, 0.37f), new Vector3(0.05f, 0.3f, 0.06f), brass, false);
-            // Window
-            var glow = new Material(Shader.Find("Sprites/Default"));
-            Box(t, "windowFrame", new Vector3(-0.62f, 1.37f, 0.27f), new Vector3(1.9f, 1.42f, 0.08f), trim, false);
-            f.Window = Box(t, "window", new Vector3(-0.62f, 1.37f, 0.32f), new Vector3(1.74f, 1.26f, 0.02f), glow, false);
-            Box(t, "barV", new Vector3(-0.62f, 1.37f, 0.34f), new Vector3(0.05f, 1.26f, 0.03f), trim, false);
-            Box(t, "desk", new Vector3(-0.62f, 0.93f, 0.335f), new Vector3(1.6f, 0.05f, 0.01f), dark, false);
-            for (int k = 0; k < 3; k++)
-            {
-                float x = -1.2f + k * 0.58f + (k > 0 ? 0.0f : 0f);
-                Box(t, "screen", new Vector3(x, 1.18f, 0.336f), new Vector3(0.36f, 0.25f, 0.01f), dark, false);
-                Box(t, "stand", new Vector3(x, 1.0f, 0.336f), new Vector3(0.05f, 0.12f, 0.01f), dark, false);
-            }
-            // Awning
-            var awn = Box(t, "awning", new Vector3(0, 2.33f, 0.62f), new Vector3(3.5f, 0.06f, 0.8f), trim, false);
-            awn.transform.localRotation = Quaternion.Euler(16, 0, 0);
-            // Sign
-            Box(t, "sign", new Vector3(0, 2.82f, 0.32f), new Vector3(3.3f, 0.66f, 0.12f), dark, false);
-            f.Name = Text(t, new Vector3(0, 2.92f, 0.39f), 0.042f, new Color(1f, 0.8f, 0.16f));
-            f.Sub = Text(t, new Vector3(0, 2.63f, 0.39f), 0.022f, new Color(0.85f, 0.87f, 0.9f));
-
-            var lg = new GameObject("lamp");
-            lg.transform.SetParent(t, false);
-            lg.transform.localPosition = new Vector3(0, 2.6f, 1.7f);
-            f.Lamp = lg.AddComponent<Light>();
-            f.Lamp.type = LightType.Point;
-            f.Lamp.range = 6f;
-            f.Lamp.color = new Color(1f, 0.86f, 0.66f);
-            return f;
+            if (!CoopManager.InGame) _told = _told && Session.I.InGroup;
+            if (_building || _street == null && _cafes.Count == 0) return;
+            foreach (var c in _cafes) c.Destroy();
+            _cafes.Clear();
+            See();
+            if (_street != null) { Street.Close(); Destroy(_street); _street = null; }
         }
 
         void OnGUI()
